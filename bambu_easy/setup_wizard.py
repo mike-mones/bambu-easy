@@ -79,6 +79,8 @@ def run_setup(config: Config) -> int:
     print(f"   ✅ Found Bambu Studio {studio.version or ''} at {studio.cli_path}".replace("  ", " "))
     print("   Tip: keep Bambu Studio updated (Help → Check for Updates). Old versions")
     print("   reject valid files and do not know newer printers.")
+    print("   Tip: in Studio's first-run screen, pick only your printer and the filaments you own.")
+    print("   That keeps its dropdowns short.")
     if studio.system_root is None:
         print("   ⚠️  Bambu Studio has not created its preset library yet.")
         print("      Open it once. In its first-run window, untick all printers except yours")

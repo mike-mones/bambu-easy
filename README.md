@@ -33,8 +33,9 @@ welcome.
 ## Install
 
 You need Python 3.10 or newer and [Bambu Studio](https://bambulab.com/en/download/studio). Open
-Studio once and finish its first-run screen so it downloads its profile library. Keep Studio up to
-date, because old versions reject newer files and do not know newer printers.
+Studio once and finish its first-run screen so it downloads its profile library. On that screen,
+pick only your own printer and the filaments you own, which keeps Studio's dropdowns short. Keep
+Studio up to date, because old versions reject newer files and do not know newer printers.
 
 ```bash
 pipx install git+https://github.com/mike-mones/bambu-easy
