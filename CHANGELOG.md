@@ -50,6 +50,7 @@ not just one person's P2S.
 - A failed run no longer leaves a `_ready.3mf` behind. The output is written only after validation
   passes, and temporary folders are cleaned up.
 - A missing Bambu Studio is now an error instead of a silent "validation skipped".
+- Bambu Studio no longer leaves a `result.json` in the folder you run bambu-easy from.
 - Overrides on one filament slot no longer spill into the other slots.
 - Removed the unused `trimesh` and `numpy` dependencies. The wheel no longer ships a stray `tests`
   package.

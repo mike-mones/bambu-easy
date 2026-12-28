@@ -7,6 +7,7 @@ import platform
 import re
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -84,9 +85,11 @@ def _data_dir_candidates() -> list[Path]:
 def read_version(cli_path: Path) -> str | None:
     """Ask the CLI for its version. The first line of --help is 'BambuStudio-<version>:'."""
     try:
-        proc = subprocess.run(
-            [str(cli_path), "--help"], capture_output=True, text=True, timeout=30
-        )
+        # Studio writes a result.json into its working directory even for --help.
+        with tempfile.TemporaryDirectory(prefix="bambu_easy_version_") as scratch:
+            proc = subprocess.run(
+                [str(cli_path), "--help"], capture_output=True, text=True, timeout=30, cwd=scratch
+            )
     except (OSError, subprocess.TimeoutExpired):
         return None
     match = _VERSION_RE.search(proc.stdout or proc.stderr or "")

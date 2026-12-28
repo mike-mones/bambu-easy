@@ -4,6 +4,7 @@ import pytest
 from bambu_easy.cli import main
 from bambu_easy.pipeline import prepare_3mf
 from bambu_easy.presets import PresetNotFoundError, PresetStore
+from bambu_easy.studio import find_studio
 from bambu_easy.threemf import read_project_settings
 
 pytestmark = pytest.mark.studio
@@ -38,6 +39,22 @@ def test_a_failed_preparation_leaves_nothing_behind(real_studio, real_store, squ
         prepare_3mf(real_studio, real_store, str(squish_3mf), str(out), machine, filament="Unobtainium 9000")
     assert not out.exists()
     assert list(tmp_path.iterdir()) == []
+
+
+def test_studio_calls_leave_no_stray_files_in_the_working_directory(real_studio, squish_3mf, tmp_path, monkeypatch):
+    # Studio writes a result.json into its working directory, even for --help. It must not land in the
+    # folder the user ran the tool from.
+    (tmp_path / "in.3mf").write_bytes(squish_3mf.read_bytes())
+    monkeypatch.chdir(tmp_path)
+    studio = find_studio()
+    assert studio.version
+    store = PresetStore(studio.system_root)
+    machine = store.machine_for(store.resolve_model("P1S"), "0.4")
+
+    result = prepare_3mf(studio, store, "in.3mf", "out.3mf", machine, filament="PLA Basic")
+
+    assert result.slice_ok is True, result.slice_message
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["in.3mf", "out.3mf"]
 
 
 def test_cli_self_test_passes(real_studio, isolated_config, capsys):
