@@ -1,0 +1,50 @@
+"""End-to-end checks against a real Bambu Studio. Skipped automatically when it is not installed."""
+import pytest
+
+from bambu_easy.cli import main
+from bambu_easy.pipeline import prepare_3mf
+from bambu_easy.presets import PresetNotFoundError, PresetStore
+from bambu_easy.threemf import read_project_settings
+
+pytestmark = pytest.mark.studio
+
+
+@pytest.fixture
+def real_store(real_studio):
+    return PresetStore(real_studio.system_root)
+
+
+@pytest.mark.parametrize("printer", ["P2S", "P1S", "A1"])
+def test_bundled_file_retargets_and_slices_for_each_printer(real_studio, real_store, squish_3mf, tmp_path, printer):
+    try:
+        model = real_store.resolve_model(printer)
+    except PresetNotFoundError:
+        pytest.skip(f"{printer} is not in this Bambu Studio's preset library")
+    machine = real_store.machine_for(model, "0.4")
+    out = tmp_path / "out.3mf"
+
+    result = prepare_3mf(real_studio, real_store, str(squish_3mf), str(out), machine, filament="PLA Basic")
+
+    assert result.slice_ok is True, result.slice_message
+    settings = read_project_settings(out)
+    assert settings["printer_model"] == model
+    assert settings["filament_settings_id"][0].startswith("Bambu PLA Basic")
+
+
+def test_a_failed_preparation_leaves_nothing_behind(real_studio, real_store, squish_3mf, tmp_path):
+    machine = real_store.machine_for(real_store.models()[0], "0.4")
+    out = tmp_path / "out.3mf"
+    with pytest.raises(PresetNotFoundError):
+        prepare_3mf(real_studio, real_store, str(squish_3mf), str(out), machine, filament="Unobtainium 9000")
+    assert not out.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_cli_self_test_passes(real_studio, isolated_config, capsys):
+    assert main(["--self-test"]) == 0
+    assert "Self-test passed" in capsys.readouterr().out
+
+
+def test_cli_refuses_dual_toolhead_printers(real_studio, isolated_config, capsys):
+    assert main(["--list-filaments", "-p", "H2D"]) == 2
+    assert "more than one toolhead" in capsys.readouterr().err

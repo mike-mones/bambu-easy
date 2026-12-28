@@ -2,6 +2,58 @@
 
 All notable changes to bambu-easy. Newest first.
 
+## 0.2.0 — 2026-12-28
+
+A ground-up rewrite so the tool works for anyone with a single-toolhead Bambu Lab printer,
+not just one person's P2S.
+
+### Changed (breaking)
+
+- **The designer's settings are kept by default.** Infill, walls, supports and other process
+  settings chosen by the model's author are no longer overwritten. Pass `-q fast|standard|quality|premium`
+  to replace them with a Bambu quality tier (this answers issue 4).
+- **Bambu Studio's own presets are the source of truth.** The vendored `_engine`, the hardcoded
+  printer, nozzle and material tables and the bundled "Mike ..." filament presets are gone.
+  Printers, nozzles, processes and filaments are read from the installed Bambu Studio, so any
+  single-toolhead printer and any filament Studio offers now works.
+- **Config moved to a per-user folder** (`~/Library/Application Support/bambu-easy` on macOS,
+  `%APPDATA%\bambu-easy` on Windows, `~/.config/bambu-easy` on Linux). An old `printer_config.json`
+  is still read when no new config exists. The config is created readable only by its owner.
+- Personal settings are now plain data in `config.json` under `filament_overrides` and
+  `process_overrides`, for example a custom nozzle temperature for one filament.
+- `--install-presets` now creates one user preset per config override, named
+  `<Bambu preset> bambu-easy`, instead of copying a bundled set.
+
+### Added
+
+- Works with every single-toolhead Bambu Lab printer Studio knows about (A1, A1 mini, A2L, H2S,
+  H3C, P1P, P1S, P2S, P3C, X1, X1 Carbon, X1E with Studio 2.9). Dual-toolhead printers are refused
+  with a clear message. `-p` picks the printer and `--list-printers` shows the choices.
+- `--list-filaments` and wider filament choice. `-f` accepts any filament Studio has for the printer.
+- Multi-filament projects keep their own filaments and colours and map each one to the closest preset.
+- macOS, Windows and Linux discovery of Bambu Studio, with `BAMBU_STUDIO_CLI`, `BAMBU_STUDIO_DATA_DIR`
+  and `BAMBU_EASY_CONFIG_DIR` overrides.
+- Real printer errors. A wrong access code, a network problem and a timeout are now told apart
+  instead of all reading "did not respond".
+- A `--doctor` check for the Studio version and profile library, and setup tips about keeping
+  Studio updated and finishing its first-run screen (issues 2 and 3).
+- Unit tests that need no Bambu Studio, integration tests that run against a real one when present,
+  GitHub Actions on macOS, Linux and Windows, and an MIT license.
+
+### Fixed
+
+- **Multi-plate projects are no longer destroyed.** The old recentring step merged every plate onto
+  plate 1. Plates, items and filaments are now checked after preparation and a lost one is an error.
+- **Files from other printers no longer fail static validation.** The hardcoded extruder-variant
+  assumption broke on current Studio. The real slice is the judge now, and static checks only look
+  at the settings bambu-easy itself wrote.
+- A failed run no longer leaves a `_ready.3mf` behind. The output is written only after validation
+  passes, and temporary folders are cleaned up.
+- A missing Bambu Studio is now an error instead of a silent "validation skipped".
+- Overrides on one filament slot no longer spill into the other slots.
+- Removed the unused `trimesh` and `numpy` dependencies. The wheel no longer ships a stray `tests`
+  package.
+
 ## 0.1.4 — 2026-06-08
 
 ### Fixed (BS slice errors on High Flow source 3MFs)
