@@ -1,3 +1,3 @@
-"""bambu-easy — friendly CLI to prepare 3MF files for the Bambu Lab P2S."""
+"""bambu-easy: prepare 3MF files for single-toolhead Bambu Lab printers."""
 
-__version__ = "0.1.3"
+__version__ = "0.2.0"

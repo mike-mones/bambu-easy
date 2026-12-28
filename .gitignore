@@ -1,5 +1,7 @@
-# Real printer credentials — never commit
+# Real printer credentials: never commit
 printer_config.json
+config.json
+.DS_Store
 
 # Python
 .venv/

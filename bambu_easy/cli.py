@@ -1,4 +1,4 @@
-"""bambu-easy CLI."""
+"""bambu-easy command line."""
 from __future__ import annotations
 
 import argparse
@@ -7,34 +7,22 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 import traceback
 from pathlib import Path
 
 from . import __version__
-from ._engine.bs_validation import (
-    DEFAULT_BS_CLI_PATH,
-    ValidationError,
-    validate_bs_cli,
-)
-from .filament_picker import (
-    FilamentResolutionError,
-    SUPPORTED_MATERIALS,
-    pick_filament,
-)
-from .nozzle_picker import SUPPORTED_NOZZLES, pick_nozzle
-from .prepare import default_output, prepare_3mf
-from .printer import (
-    PrinterConfigError,
-    config_path,
-    load_config,
-    query as query_printer_status,
-)
-from .source_check import check_source_3mf
-from .auto_convert import convert_to_p2s
-from .install_presets import install_presets, verify_preset_names_match_engine
-from .setup_wizard import run_setup
-
-QUALITY_TIERS = ("fast", "standard", "quality", "premium")
+from .config import BED_TYPES, Config, ConfigError, config_path, load_config
+from .filaments import pick_spool
+from .pipeline import default_output, inspect_source, prepare_3mf
+from .presets import (QUALITY_TIERS, Machine, PresetNotFoundError, PresetStore, UnsupportedPrinterError,
+                      fmt_nozzle)
+from .printer import (PrinterError, PrinterStatus, dual_nozzle_model_from_serial, model_from_serial,
+                      query_printer)
+from .studio import StudioInstall, StudioNotFoundError, find_studio
+from .threemf import ThreeMFError
+from .userpresets import install_override_presets
+from .validate import ValidationError
 
 
 def _info(msg: str) -> None:
@@ -53,366 +41,422 @@ def _fail(msg: str) -> None:
     print(f"❌ {msg}", file=sys.stderr)
 
 
-def cmd_doctor() -> int:
-    print("bambu-easy doctor")
-    print("─────────────────")
-
-    # 1. BS CLI
-    if os.path.exists(DEFAULT_BS_CLI_PATH):
-        _ok(f"Bambu Studio CLI found: {DEFAULT_BS_CLI_PATH}")
-    else:
-        _warn(f"Bambu Studio CLI NOT found at {DEFAULT_BS_CLI_PATH}")
-        print("    Install Bambu Studio from https://bambulab.com/en/download/studio")
-        print("    Without it, --bs-validate cannot run (you'll need --skip-bs-validate).")
-
-    # 2. User presets installed in BS
-    from .install_presets import (
-        bs_user_data_root,
-        find_active_user_dir,
-        list_vendored_presets,
-    )
-    bs_root = bs_user_data_root()
-    if bs_root and bs_root.is_dir():
-        active = find_active_user_dir(bs_root)
-        if active:
-            target_filament = active / "filament"
-            installed = {p.name for p in target_filament.glob("*.json")} if target_filament.is_dir() else set()
-            shipped = {p.name for p in list_vendored_presets()}
-            missing = shipped - installed
-            if not missing:
-                _ok(f"Filament user presets installed ({len(shipped)} files)")
-            else:
-                _warn(f"Filament user presets MISSING: {len(missing)} of {len(shipped)}")
-                for name in sorted(missing):
-                    print(f"      - {name}")
-                print("    Run: bambu-easy --install-presets")
-        else:
-            _warn(f"No Bambu Studio user account under {bs_root / 'user'}")
-            print("    Sign in to Bambu Studio at least once, then run:")
-            print("      bambu-easy --install-presets")
-    else:
-        _warn("Bambu Studio user-data folder not found")
-        print("    Open Bambu Studio at least once.")
-
-    # 3. printer_config.json
-    cfg_path = config_path()
+def _open_studio() -> tuple[StudioInstall, PresetStore] | None:
     try:
-        cfg = load_config()
-        _ok(f"printer_config.json valid: {cfg_path}")
-        print(f"    printer_ip:  {cfg['printer_ip']}")
-        print(f"    serial:      {cfg.get('serial', '(missing)')}")
-    except PrinterConfigError as exc:
+        studio = find_studio()
+    except StudioNotFoundError as exc:
         _fail(str(exc))
-        print("    Run: bambu-easy --setup")
-        return 1
+        return None
+    if studio.system_root is None:
+        _fail("Bambu Studio has not set up its preset library yet. Open Bambu Studio once, "
+              "pick your printer in its first-run window, then run bambu-easy again.")
+        return None
+    return studio, PresetStore(studio.system_root)
 
-    # 4. MQTT reachable
-    print("Polling printer over MQTT (up to 8s)...")
-    status = query_printer_status(cfg, timeout=8.0)
-    if status is None:
-        _warn("Printer did not respond. Common causes:")
-        print("    • Printer is off or asleep.")
-        print("    • Printer is on a different Wi-Fi network than this machine.")
-        print(f"    • The IP address has changed (current config: {cfg.get('printer_ip')}).")
-        print("    • The access code is wrong (re-check it in Bambu Studio or on the printer).")
-        print("    • [Rare] Older firmware may need 'LAN Only Mode' enabled (Settings →")
-        print("      General → LAN Only Mode). This disables cloud features (mobile app,")
-        print("      remote start, remote camera) — only enable as a last resort.")
-        print("    bambu-easy can still work — it will fall back to settings baked in the source 3MF.")
-        return 0
-    _ok(f"Printer online — nozzle {status.get('nozzle_diameter')}mm ({status.get('nozzle_type')})")
-    spools = status.get("spools") or []
-    loaded = [s for s in spools if s.get("type")]
-    if loaded:
-        print(f"    AMS: {len(loaded)} loaded slot(s)")
-        for s in loaded:
-            label = (s.get("sub_brand") or s.get("type") or "?")
-            print(f"      {s['slot']}: {label}  ({s.get('remain', '?')}%)")
+
+def configured_model(config: Config, store: PresetStore) -> str | None:
+    """The printer model from config, or inferred from the serial number."""
+    printer = config.printer
+    if not printer:
+        return None
+    if printer.model:
+        return store.resolve_model(printer.model)
+    dual = dual_nozzle_model_from_serial(printer.serial)
+    if dual:
+        raise UnsupportedPrinterError(
+            f"Your printer looks like a {dual}, which has two toolheads. "
+            "bambu-easy supports single-toolhead printers for now.")
+    model = model_from_serial(printer.serial)
+    return store.resolve_model(model) if model else None
+
+
+def poll_printer(config: Config, timeout: float = 6.0) -> tuple[PrinterStatus | None, str | None]:
+    """Query the live printer. Returns (status, reason_if_unavailable)."""
+    printer = config.printer
+    if not printer or not printer.can_connect:
+        return None, None
+    try:
+        return query_printer(printer.ip, printer.access_code, timeout=timeout), None
+    except PrinterError as exc:
+        return None, f"{exc.kind}: {exc}"
+
+
+def cmd_list_printers() -> int:
+    opened = _open_studio()
+    if not opened:
+        return 2
+    studio, store = opened
+    print(f"Single-toolhead printers in Bambu Studio {studio.version or ''}:".replace("  ", " "))
+    for model in store.models():
+        print(f"  {model:<26} nozzles: {', '.join(store.nozzles_for(model))} mm")
+    dual = sorted({m.model for m in store.machines() if not m.single_toolhead})
+    if dual:
+        print(f"Not supported yet (more than one toolhead): {', '.join(dual)}")
     return 0
 
 
-def cmd_self_test(skip_bs_validate: bool, debug: bool) -> int:
-    here = Path(__file__).resolve().parent
-    fixture = here.parent / "tests" / "fixtures" / "squish_test.3mf"
-    if not fixture.exists():
-        _fail(f"Bundled test fixture missing: {fixture}")
+def cmd_list_filaments(config: Config, printer_arg: str | None, nozzle_arg: str | None) -> int:
+    opened = _open_studio()
+    if not opened:
         return 2
-    out = fixture.with_name("squish_test_ready.3mf")
-    print(f"Self-test: preparing {fixture}")
+    _, store = opened
     try:
-        result = prepare_3mf(
-            input_path=str(fixture),
-            output_path=str(out),
-            nozzle="0.4mm",
-            material="PLA Matte",
-            tier="standard",
-            do_bs_validate=not skip_bs_validate,
-        )
-    except ValidationError as exc:
-        _fail(f"Settings validation failed: {exc}")
+        model = store.resolve_model(printer_arg) if printer_arg else configured_model(config, store)
+        if not model:
+            _fail("Tell me which printer: bambu-easy --list-filaments --printer P2S")
+            return 2
+        machine = store.machine_for(model, nozzle_arg or "0.4")
+    except PresetNotFoundError as exc:
+        _fail(str(exc))
         return 2
-    except Exception as exc:
-        _fail(f"Internal error: {type(exc).__name__}: {exc}")
-        if debug:
-            traceback.print_exc()
+    print(f"Filaments Bambu Studio offers for {machine.name} (use with -f):")
+    for name in store.filament_families(machine):
+        print(f"  {name.removeprefix('Bambu ')}")
+    return 0
+
+
+def cmd_install_presets(config: Config, overwrite: bool) -> int:
+    opened = _open_studio()
+    if not opened:
         return 2
-    _ok(f"Bake complete: {result.output_path} ({result.settings_count} settings)")
-    print(f"   filament_settings_id = {result.filament_settings_id}")
-    print(f"   nozzle_temperature   = {result.nozzle_temperature}")
-    if result.bs_ok is None:
-        _warn("BS validation skipped")
-    elif result.bs_ok:
-        _ok(f"BS validation: {result.bs_message}")
+    studio, store = opened
+    if not config.filament_overrides:
+        print("No filament_overrides in your config, so there is nothing to install.")
+        print(f"Config file: {config.path or config_path()}")
+        return 0
+    try:
+        model = configured_model(config, store)
+    except PresetNotFoundError as exc:
+        _fail(str(exc))
+        return 2
+    if not model:
+        _fail("Set your printer first: bambu-easy --setup")
+        return 2
+    report = install_override_presets(studio, store, config, model, overwrite=overwrite)
+    for name in report.installed:
+        _ok(f"Installed: {name}")
+    for name in report.unchanged:
+        print(f"⏭  Already there: {name}")
+    for warning in report.warnings:
+        _warn(warning)
+    if report.target:
+        print(f"Folder: {report.target}")
+    if report.installed:
+        print("ℹ️  Quit and re-open Bambu Studio so it picks up the new presets.")
+    return 0 if report.target else 2
+
+
+def cmd_doctor(config: Config) -> int:
+    print("bambu-easy doctor")
+    print("─────────────────")
+    code = 0
+    try:
+        studio = find_studio()
+    except StudioNotFoundError as exc:
+        _fail(str(exc))
+        return 1
+    _ok(f"Bambu Studio {studio.version or '(version unknown)'}: {studio.cli_path}")
+    if studio.system_root is None:
+        _warn(f"No preset library at {studio.data_dir}. Open Bambu Studio once to create it.")
+        return 1
+    store = PresetStore(studio.system_root)
+    _ok(f"Preset library found ({len(store.models())} single-toolhead printers)")
+    print("    Keep Bambu Studio up to date. Old versions reject valid files and miss newer printers.")
+
+    where = config.path or config_path()
+    if config.legacy:
+        _warn(f"Using the old config at {where}. Run `bambu-easy --setup` to move it to {config_path()}")
+    elif config.printer:
+        _ok(f"Config: {where}")
     else:
-        _fail(f"BS validation failed: {result.bs_message}")
-        return 2
-    # Cleanup
+        _warn(f"No config yet ({config_path()}). Run `bambu-easy --setup`. Files can still be prepared without it.")
+
     try:
-        out.unlink()
-    except OSError:
-        pass
+        model = configured_model(config, store)
+    except PresetNotFoundError as exc:
+        _fail(str(exc))
+        return 1
+    if model:
+        _ok(f"Printer: {model} (nozzles {', '.join(store.nozzles_for(model))} mm)")
+    elif config.printer:
+        _warn("Could not tell which printer this is. Add \"model\" to the config or re-run `bambu-easy --setup`.")
+        code = 1
+
+    if config.printer and config.printer.can_connect:
+        print("Polling the printer over MQTT (up to 8s)...")
+        status, reason = poll_printer(config, timeout=8.0)
+        if status is None:
+            _warn(f"Printer not available: {reason}")
+            print("    bambu-easy still works. It falls back to the settings in the file itself.")
+        else:
+            _ok(f"Printer online, {status.nozzle or '?'}mm nozzle ({status.nozzle_type or '?'})")
+            for spool in (s for s in status.spools if s.loaded):
+                print(f"      {spool.slot}: {spool.name or spool.material}  ({spool.remain if spool.remain >= 0 else '?'}%)")
+    elif config.printer:
+        print("    No LAN access code saved, so live printer features are off.")
+
+    if config.filament_overrides:
+        from .userpresets import installed_override_presets
+        have = installed_override_presets(studio)
+        print(f"    Filament overrides for: {', '.join(sorted(config.filament_overrides))}. "
+              "They are written into every file bambu-easy prepares.")
+        if have:
+            _ok(f"{len(have)} optional bambu-easy filament preset(s) installed in Bambu Studio")
+    return code
+
+
+def cmd_self_test(config: Config, skip_validate: bool, debug: bool,
+                  printer: str | None = None, nozzle: str | None = None) -> int:
+    opened = _open_studio()
+    if not opened:
+        return 2
+    studio, store = opened
+    fixture = Path(__file__).resolve().parent / "data" / "squish_test.3mf"
+    if not fixture.is_file():
+        _fail(f"Bundled test file missing: {fixture}")
+        return 2
+    try:
+        model = store.resolve_model(printer) if printer else configured_model(config, store)
+        if not model:
+            models = store.models()
+            if not models:
+                raise PresetNotFoundError("No single-toolhead printer profiles found in Bambu Studio.")
+            model = models[0]
+        sizes = store.nozzles_for(model)
+        default_size = "0.4" if "0.4" in sizes else sizes[0]
+        machine = store.machine_for(model, nozzle or config.default("nozzle") or default_size)
+    except PresetNotFoundError as exc:
+        _fail(str(exc))
+        return 2
+    print(f"Self-test: preparing the bundled file for {machine.name}")
+    with tempfile.TemporaryDirectory(prefix="bambu_easy_selftest_") as tmp:
+        out = Path(tmp) / "selftest_ready.3mf"
+        try:
+            result = prepare_3mf(studio, store, str(fixture), str(out), machine,
+                                 validate=not skip_validate, filament="PLA Basic")
+        except (ValidationError, PresetNotFoundError, ThreeMFError) as exc:
+            _fail(f"Self-test failed: {exc}")
+            return 2
+        except Exception as exc:  # noqa: BLE001 - surface anything unexpected
+            _fail(f"Internal error: {type(exc).__name__}: {exc}")
+            if debug:
+                traceback.print_exc()
+            return 2
+    _ok(f"Prepared with {', '.join(sorted(set(result.filaments)))}")
+    if result.slice_ok is None:
+        _warn("Slice check skipped")
+    else:
+        _ok(result.slice_message)
     _ok("Self-test passed")
     return 0
 
 
-def _print_decisions(
-    input_path: str,
-    nozzle_dec,
-    filament_dec,
-    tier: str,
-    status: dict | None,
-) -> None:
-    _info(f"🔍 Reading {input_path}")
-    if status is not None:
-        _ok(f"Live printer online — attached nozzle: {status.get('nozzle_diameter')}mm "
-            f"({status.get('nozzle_type', '?')})")
-        spools = status.get("spools") or []
-        for s in spools:
-            if s.get("type"):
-                label = (s.get("sub_brand") or s.get("type") or "?")
-                print(f"    AMS {s['slot']}: {label} ({s.get('remain', '?')}%)")
+def _target_model(args, config: Config, store: PresetStore, source_model: str | None) -> tuple[str, str, bool]:
+    """Return the target, its origin and whether the configured printer can supply live data."""
+    try:
+        saved = configured_model(config, store)
+    except PresetNotFoundError:
+        if not args.printer:
+            raise
+        saved = None
+    if args.printer:
+        model = store.resolve_model(args.printer)
+        return model, "--printer", model == saved
+    if saved:
+        return saved, "your config", True
+    if source_model:
+        return store.resolve_model(source_model), "taken from the file, no printer in your config", False
+    raise PresetNotFoundError("I don't know which printer to prepare for. Run `bambu-easy --setup`, "
+                              "or pass --printer P2S (or P1S, A1, X1C ...).")
+
+
+def _choose_nozzle(args, config: Config, store: PresetStore, model: str,
+                   source_nozzle: str | None, status: PrinterStatus | None) -> tuple[Machine, str]:
+    attached = fmt_nozzle(status.nozzle) if status and status.nozzle else None
+    if args.nozzle:
+        nozzle, why = fmt_nozzle(args.nozzle), "--nozzle"
+    elif source_nozzle:
+        nozzle, why = source_nozzle, "set in the file"
+    elif attached:
+        nozzle, why = attached, "attached to the printer"
     else:
-        _warn("Live printer offline (or unreachable) — proceeding with baked-in defaults")
-    print("🎯 Decisions:")
-    if nozzle_dec.attached is not None:
-        match = "matches attached ✅" if not nozzle_dec.mismatch else "MISMATCH ❌"
-        print(f"    Nozzle:   {nozzle_dec.nozzle}  ← {nozzle_dec.source} ({match})")
-    else:
-        print(f"    Nozzle:   {nozzle_dec.nozzle}  ← {nozzle_dec.source}")
-    print(f"    Filament: {filament_dec.material}  ← {filament_dec.source}")
-    print(f"    Quality:  {tier}")
+        nozzle, why = fmt_nozzle(config.default("nozzle", "0.4")), "default"
+    machine = store.machine_for(model, nozzle)
+    if attached:
+        verdict = "matches the attached nozzle" if attached == nozzle else f"MISMATCH, printer has {attached}mm"
+        why += f", {verdict}"
+    return machine, f"Nozzle: {nozzle}mm ({why})"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="bambu-easy",
+        description="Prepare a 3MF for your Bambu Lab printer: right nozzle, filament and printer "
+                    "profile, designer settings kept, checked by a real slice.",
+        epilog="Run `bambu-easy --doctor` to check your setup.",
+    )
+    parser.add_argument("input", nargs="?", help="3MF project to prepare (for example a MakerWorld download)")
+    parser.add_argument("-o", "--output", help="Where to write the result. Default: <name>_ready.3mf")
+    parser.add_argument("-p", "--printer", help="Printer model, for example P2S, P1S, A1, X1C. "
+                                                "Default: from your config, else from the file.")
+    parser.add_argument("-n", "--nozzle", help="Nozzle diameter in mm. Default: from the file.")
+    parser.add_argument("-f", "--filament", help='Filament name, for example "PLA Matte". '
+                                                  "See --list-filaments. Default: loaded AMS spool or the file's own.")
+    parser.add_argument("-q", "--quality", choices=QUALITY_TIERS, default=None,
+                        help="Replace the designer's quality settings with a tier. Default: keep them.")
+    parser.add_argument("--slot", help='Use a live AMS slot for a single-filament project, for example "A2".')
+    parser.add_argument("--color", help="Filament colour as #RRGGBB. Default: the project's or the AMS spool's.")
+    parser.add_argument("--bed", choices=BED_TYPES, help="Build plate type. Default: from config or the file.")
+    parser.add_argument("--skip-bs-validate", action="store_true",
+                        help="Skip the headless slice check (faster, less safe).")
+    parser.add_argument("--force", action="store_true", help="Go ahead even if the nozzle does not match the printer.")
+    parser.add_argument("--no-open", dest="auto_open", action="store_false",
+                        help="Do not open the result in Bambu Studio.")
+    parser.set_defaults(auto_open=True)
+    parser.add_argument("--setup", action="store_true", help="Interactive first-time setup.")
+    parser.add_argument("--doctor", action="store_true", help="Check Bambu Studio, config and printer connection.")
+    parser.add_argument("--self-test", action="store_true", help="Prepare the bundled test file end to end.")
+    parser.add_argument("--install-presets", action="store_true",
+                        help="Optional: also add your filament overrides to Bambu Studio as named presets.")
+    parser.add_argument("--list-printers", action="store_true", help="Show supported printers and nozzles.")
+    parser.add_argument("--list-filaments", action="store_true", help="Show filaments available for your printer.")
+    parser.add_argument("--debug", action="store_true", help="Show full tracebacks.")
+    parser.add_argument("--version", action="version", version=f"bambu-easy {__version__}")
+    return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        prog="bambu-easy",
-        description="Friendly CLI to prepare 3MF files for the Bambu Lab P2S.",
-        epilog="Run `bambu-easy --doctor` to verify your install.",
-    )
-    parser.add_argument("input", nargs="?", help="Source 3MF (typically a MakerWorld download)")
-    parser.add_argument("-o", "--output", help="Output path. Default: <input stem>_ready.3mf")
-    parser.add_argument("-q", "--quality", choices=QUALITY_TIERS, default="standard")
-    parser.add_argument("-f", "--filament", choices=SUPPORTED_MATERIALS, default=None,
-                        help="Override auto-detected filament.")
-    parser.add_argument("--slot", default=None,
-                        help='Prefer a specific AMS slot, e.g. "A2". Overrides "most filled".')
-    parser.add_argument("--color", default=None,
-                        help="Filament color hex like '#B76E79'. Defaults to AMS slot color when known.")
-    parser.add_argument("-n", "--nozzle", choices=SUPPORTED_NOZZLES, default=None,
-                        help="Override auto-detected nozzle (mm).")
-    parser.add_argument("--skip-bs-validate", action="store_true",
-                        help="Skip the headless BS slice (faster, less safe).")
-    parser.add_argument("--force", action="store_true",
-                        help="Bypass nozzle-mismatch hard-stop.")
-    parser.add_argument("--no-open", dest="auto_open", action="store_false",
-                        help="Don't auto-open the result in Bambu Studio.")
-    parser.set_defaults(auto_open=True)
-    parser.add_argument("--doctor", action="store_true",
-                        help="Check install: BS CLI + printer config + MQTT reachability.")
-    parser.add_argument("--self-test", action="store_true",
-                        help="Run end-to-end on bundled fixture.")
-    parser.add_argument("--setup", action="store_true",
-                        help="Interactive first-time setup wizard.")
-    parser.add_argument("--install-presets", action="store_true",
-                        help="Copy bambu-easy's filament presets into Bambu Studio.")
-    parser.add_argument("--debug", action="store_true",
-                        help="Show full Python traceback on unexpected errors.")
-    parser.add_argument("--version", action="version", version=f"bambu-easy {__version__}")
-    args = parser.parse_args(argv)
+    args = build_parser().parse_args(argv)
+
+    try:
+        config = load_config()
+    except ConfigError as exc:
+        _fail(str(exc))
+        return 2
 
     if args.setup:
-        return run_setup()
+        from .setup_wizard import run_setup
+        return run_setup(config)
+    if args.list_printers:
+        return cmd_list_printers()
+    if args.list_filaments:
+        return cmd_list_filaments(config, args.printer, args.nozzle)
     if args.install_presets:
-        result = install_presets(overwrite=False)
-        if not result.success:
-            _fail(result.message)
-            return 2
-        for name in result.installed:
-            _ok(f"Installed: {name}")
-        for name in result.skipped:
-            print(f"⏭  Already there: {name}")
-        print(f"Target: {result.target_dir}")
-        if result.installed:
-            print("ℹ️  Quit and re-open Bambu Studio so it picks up the new presets.")
-        return 0
+        return cmd_install_presets(config, overwrite=False)
     if args.doctor:
-        return cmd_doctor()
+        return cmd_doctor(config)
     if args.self_test:
-        return cmd_self_test(skip_bs_validate=args.skip_bs_validate, debug=args.debug)
-
+        return cmd_self_test(config, args.skip_bs_validate, args.debug, args.printer, args.nozzle)
     if not args.input:
-        parser.print_help()
+        build_parser().print_help()
         return 0
 
-    input_path = args.input
-    if not os.path.exists(input_path):
-        _fail(f"Input file not found: {input_path}")
+    source = args.input
+    if not os.path.exists(source):
+        _fail(f"Input file not found: {source}")
         return 2
-    if not input_path.lower().endswith(".3mf"):
-        _warn(f"Input does not end in .3mf: {input_path}")
-
-    output_path = args.output or default_output(input_path)
-    if os.path.abspath(output_path) == os.path.abspath(input_path):
-        _fail("Output path must differ from input — refusing to overwrite the source.")
+    output = args.output or default_output(source)
+    if os.path.abspath(output) == os.path.abspath(source):
+        _fail("The output must be a different file from the input.")
         return 2
 
-    # 0. Source-printer check. If this 3MF was uploaded for a non-P2S printer
-    # (common with MakerWorld downloads), retarget it via BS CLI before
-    # continuing. BS does this internally when a user opens such a file in
-    # the GUI; we automate the equivalent.
-    source = check_source_3mf(input_path)
-    if not source.is_p2s:
-        _info(f"🔄 Source 3MF was built for {source.detected_printer}.")
-        _info("   Retargeting to Bambu Lab P2S via Bambu Studio CLI...")
-        conv = convert_to_p2s(input_path)
-        if not conv.success:
-            _fail(f"Auto-conversion failed: {conv.message}")
-            print()
-            print("   📋 Fallback (one-time, ~30 seconds):")
-            print(f"     1. Open the file in Bambu Studio: {input_path}")
-            print("     2. Click YES when asked to switch to your current printer.")
-            print("     3. File → Save Project (⌘S / Ctrl+S).")
-            print(f"     4. Re-run: bambu-easy {input_path}")
+    opened = _open_studio()
+    if not opened:
+        return 2
+    studio, store = opened
+    if config.legacy:
+        _warn(f"Reading the old config at {config.path}. `bambu-easy --setup` moves it to {config_path()}.")
+
+    try:
+        _info(f"🔍 Reading {source}")
+        info = inspect_source(source)
+        model, origin, use_live = _target_model(args, config, store, info.model)
+        if args.slot and (args.filament or info.slots != 1):
+            _fail("--slot requires a single-filament project without -f.")
             return 2
-        _ok(f"Retargeted ({conv.message})")
-        # Replace input_path for the rest of the pipeline; the user's
-        # output path is still derived from the ORIGINAL filename so they
-        # don't end up with `converted_ready.3mf`.
-        input_path = conv.converted_path or input_path
+        status, reason = poll_printer(config) if use_live else (None, None)
+        if not use_live and config.printer and config.printer.can_connect:
+            _info("The saved printer is not the target. Its nozzle and AMS will not be used.")
+        if status is not None:
+            _ok(f"Live printer online, {status.nozzle or '?'}mm nozzle")
+        elif reason:
+            _warn(f"Live printer unavailable ({reason}).")
+        if args.slot and status is None:
+            _fail("--slot requires a live connection to the target printer. Check `bambu-easy --doctor`.")
+            return 2
+        machine, nozzle_reason = _choose_nozzle(args, config, store, model, info.nozzle, status)
+        _info("🎯 Decisions:")
+        print(f"    Printer: {model} ({origin})")
+        print(f"    {nozzle_reason}")
 
-    # 1. Try to query printer (best effort)
-    try:
-        cfg = load_config()
-    except PrinterConfigError as exc:
-        _warn(f"printer_config.json: {exc}")
-        cfg = None
+        attached = fmt_nozzle(status.nozzle) if status and status.nozzle else None
+        if attached and attached != machine.nozzle and not args.force:
+            print()
+            _fail("Nozzle mismatch")
+            print(f"   This file needs a {machine.nozzle}mm nozzle but the printer has {attached}mm.")
+            print(f"   Swap the nozzle and run again, run with -n {attached} to use what is attached,")
+            print("   or add --force to continue anyway (not recommended).")
+            return 1
 
-    status = None
-    if cfg is not None:
-        status = query_printer_status(cfg, timeout=6.0)
+        spool = None
+        if status and info.slots == 1 and not args.filament:
+            spool = pick_spool(store, machine, status.spools, args.slot)
+            if args.slot and spool is None:
+                _fail(f"AMS slot {args.slot} is empty or holds a filament I can't match.")
+                return 2
+            if spool is None and any(s.loaded for s in status.spools):
+                _fail("No loaded AMS filament matches a compatible preset. Check --list-filaments or specify -f.")
+                return 2
+            if spool:
+                print(f"    AMS slot: {spool[0].slot} ({spool[1]})")
 
-    attached = status.get("nozzle_diameter") if status else None
-    spools = status.get("spools") if status else None
-
-    # 2. Resolve nozzle
-    try:
-        nozzle_dec = pick_nozzle(
-            source_3mf=input_path,
-            attached_diameter=attached,
-            override=args.nozzle,
-        )
-    except ValueError as exc:
-        _fail(str(exc))
-        return 2
-
-    # 3. Resolve filament
-    try:
-        filament_dec = pick_filament(
-            source_3mf=input_path,
-            spools=spools,
-            override=args.filament,
-            slot_hint=args.slot,
-        )
-    except FilamentResolutionError as exc:
-        _fail(str(exc))
-        return 2
-
-    _print_decisions(input_path, nozzle_dec, filament_dec, args.quality, status)
-
-    # 4. Hard-stop on nozzle mismatch
-    if nozzle_dec.mismatch and not args.force:
-        print()
-        _fail("Nozzle mismatch")
-        print(f"   You requested:    {nozzle_dec.nozzle}")
-        print(f"   Printer has:      {nozzle_dec.attached}mm")
-        print("   What to do:")
-        print(f"     Option 1: Swap to the {nozzle_dec.nozzle} nozzle on the printer, then re-run.")
-        print(f"     Option 2: Re-run without -n to use the {nozzle_dec.attached}mm nozzle.")
-        print("     Option 3: Re-run with --force to override (NOT recommended).")
-        return 1
-    if nozzle_dec.mismatch and args.force:
-        _warn(f"Nozzle mismatch overridden by --force ({nozzle_dec.nozzle} vs attached {nozzle_dec.attached}mm)")
-
-    # 5. Compose / bake / validate
-    print(f"🔧 Composing profile ({nozzle_dec.nozzle} + {filament_dec.material} + {args.quality})")
-    print("🔧 Baking settings into project_settings.config")
-    chosen_color = args.color or filament_dec.color
-    try:
+        quality = args.quality
+        print(f"    Quality:  {quality or 'keep the file’s own settings'}")
+        _info(f"🔧 Preparing for {machine.name}")
         result = prepare_3mf(
-            input_path=input_path,
-            output_path=output_path,
-            nozzle=nozzle_dec.nozzle,
-            material=filament_dec.material,
-            tier=args.quality,
-            do_bs_validate=not args.skip_bs_validate,
-            filament_color=chosen_color,
+            studio, store, source, output, machine, config=config, tier=quality,
+            filament=args.filament, spool=spool, color=args.color, bed_type=args.bed,
+            validate=not args.skip_bs_validate, log=_info,
         )
+    except (PresetNotFoundError, ThreeMFError) as exc:
+        _fail(str(exc))
+        return 2
     except ValidationError as exc:
-        _fail(f"Settings validation failed:\n{exc}")
+        _fail(f"Bambu Studio did not accept the result: {exc}")
+        print("   No output was written. Re-run with --debug for details, or open the original file")
+        print("   in Bambu Studio to see what it complains about.")
         return 2
-    except FileNotFoundError as exc:
-        _fail(f"File not found while baking: {exc}")
-        return 2
-    except Exception as exc:
-        _fail(f"Internal error: {type(exc).__name__}: {exc}. Please report this.")
+    except Exception as exc:  # noqa: BLE001 - last-resort message with a way to get the traceback
+        _fail(f"Unexpected error: {type(exc).__name__}: {exc}. Please report it.")
         if args.debug:
             traceback.print_exc()
         return 2
 
-    print("🔬 Static validation... clean")
-    for w in result.warnings:
-        print(f"🪄 {w}")
-    if result.bs_ok is None:
-        _warn("BS slice validation skipped (--skip-bs-validate)")
-    elif result.bs_ok:
-        print(f"🔬 BS slice validation... {result.bs_message}")
+    for label, preset in (("Process", result.process),):
+        if preset:
+            print(f"    {label}:  {preset}")
+    print(f"    Filament: {', '.join(sorted(set(result.filaments)))}")
+    for note in result.notes:
+        print(f"🪄 {note}")
+    if result.slice_ok is None:
+        _warn("Slice check skipped (--skip-bs-validate)")
     else:
-        _fail(f"BS slice validation FAILED: {result.bs_message}")
-        print("   The output 3MF was written but Bambu Studio rejected it on slice.")
-        print("   Re-run with --debug, or open the file in BS to see the toast error.")
-        return 2
+        print(f"🔬 Slice check: {result.slice_message}")
 
     print()
-    _ok(f"Done! Output: {output_path}")
+    _ok(f"Done! {output}")
     if args.auto_open:
-        opened, msg = _open_in_default_app(output_path)
-        if opened:
-            print(f"   🚀 Opening in Bambu Studio... ({msg})")
-            print("   When BS finishes loading, just press Print.")
+        opened_ok, message = _open_in_default_app(output)
+        if opened_ok:
+            print(f"   🚀 Opening in Bambu Studio ({message}).")
         else:
-            _warn(f"Couldn't auto-open ({msg}). Open it manually in Bambu Studio and press Print.")
-    else:
-        print(f"   Open {output_path} in Bambu Studio and press Print.")
+            _warn(f"Could not open it automatically ({message}). Open the file in Bambu Studio.")
+    print("   Slice in Bambu Studio and check Preview, the nozzle and filament mapping before printing.")
     return 0
 
 
 def _open_in_default_app(path: str) -> tuple[bool, str]:
-    """Open a file in the OS default handler (Bambu Studio for .3mf).
-
-    Returns (success, message). Never raises — auto-open is a convenience,
-    not a critical step. macOS uses `open`, Windows uses `os.startfile`,
-    Linux uses `xdg-open`.
-    """
+    """Open a file with the OS default app (Bambu Studio for .3mf). Never raises."""
     system = platform.system()
     try:
         if system == "Darwin":

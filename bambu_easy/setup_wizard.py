@@ -1,187 +1,159 @@
-"""Interactive `bambu-easy --setup` wizard.
-
-Walks a first-time user through:
-  1. printer_config.json (IP + serial + LAN access code)
-  2. Vendored user-preset install into Bambu Studio
-  3. A doctor run to confirm everything works
-
-Designed for people who have never touched a CLI configuration file.
-Every prompt has a hint about where to find the value on the printer
-or in Bambu Studio.
-"""
+"""Interactive `bambu-easy --setup`."""
 from __future__ import annotations
 
-import json
-import os
+import getpass
 import re
-from pathlib import Path
+import sys
 
-from .install_presets import install_presets
-from .printer import config_path
+from .config import Config, PrinterConfig, config_path, save_config
+from .presets import PresetNotFoundError, PresetStore
+from .printer import dual_nozzle_model_from_serial, model_from_serial
+from .studio import StudioNotFoundError, find_studio
 
-
-_IPV4_RE = re.compile(
-    r"^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}"
-    r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$"
-)
+_IPV4_RE = re.compile(r"^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$")
 _SERIAL_RE = re.compile(r"^[A-Z0-9]{8,20}$", re.IGNORECASE)
-# Bambu access codes are 8 hex characters (e.g., 0b78d6bd). Older firmware
-# sometimes shows 8 digits — accept both.
-_ACCESS_CODE_RE = re.compile(r"^[0-9a-fA-F]{8}$")
+_ACCESS_CODE_RE = re.compile(r"^[0-9A-Za-z]{8}$")
 
 
-def _ask(prompt: str, default: str | None = None, validator=None, hint: str | None = None) -> str:
-    """Prompt for input with optional default, hint, and validator."""
+def _ask(prompt: str, default: str | None = None, validator=None, hint: str | None = None,
+         *, secret: bool = False) -> str:
     if hint:
         print(f"   💡 {hint}")
-    suffix = f" [{default}]" if default else ""
+    suffix = ""
+    if default:
+        suffix = " [Enter to keep saved code]" if secret else f" [{default}]"
+    read = getpass.getpass if secret and sys.stdin.isatty() else input
     while True:
         try:
-            val = input(f"   {prompt}{suffix}: ").strip()
+            value = read(f"   {prompt}{suffix}: ").strip()
         except (EOFError, KeyboardInterrupt):
-            print("\n   Aborted.")
+            print("\n   Stopped.")
             raise SystemExit(130)
-        if not val and default is not None:
-            val = default
-        if not val:
+        if not value and default is not None:
+            value = default
+        if not value:
             print("   ⚠️  Required.")
             continue
-        if validator and not validator(val):
+        if validator and not validator(value):
             print("   ⚠️  That doesn't look right. Try again.")
             continue
-        return val
+        return value
 
 
 def _ask_yes_no(prompt: str, default: bool = True) -> bool:
     suffix = " [Y/n]" if default else " [y/N]"
-    try:
-        val = input(f"   {prompt}{suffix}: ").strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        print("\n   Aborted.")
-        raise SystemExit(130)
-    if not val:
-        return default
-    return val.startswith("y")
+    while True:
+        try:
+            value = input(f"   {prompt}{suffix}: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\n   Stopped.")
+            raise SystemExit(130)
+        if not value:
+            return default
+        if value in ("y", "yes"):
+            return True
+        if value in ("n", "no"):
+            return False
+        print("   ⚠️  Please answer y or n.")
 
 
-def run_setup() -> int:
+def _pick_model(store: PresetStore, current: str | None) -> str:
+    models = store.models()
+    print("   Which printer do you have?")
+    for number, model in enumerate(models, 1):
+        print(f"     {number:>2}. {model.removeprefix('Bambu Lab ')}")
+    print("   (Printers with two toolheads, such as the H2D, are not supported yet.)")
+    default = str(models.index(current) + 1) if current in models else None
+    while True:
+        answer = _ask("Number", default=default)
+        if answer.isdigit() and 1 <= int(answer) <= len(models):
+            return models[int(answer) - 1]
+        print("   ⚠️  Pick one of the numbers above.")
+
+
+def run_setup(config: Config) -> int:
     print("bambu-easy setup")
     print("════════════════")
     print()
-    print("This wizard will get you ready to print in about 2 minutes.")
-    print("You'll need:")
-    print("  • Your printer powered on, with LAN Only Mode enabled.")
-    print("  • Bambu Studio installed (https://bambulab.com/en/download/studio).")
+
+    print("───── 1/3 · Bambu Studio ─────")
+    try:
+        studio = find_studio()
+    except StudioNotFoundError as exc:
+        print(f"   ❌ {exc}")
+        return 2
+    print(f"   ✅ Found Bambu Studio {studio.version or ''} at {studio.cli_path}".replace("  ", " "))
+    print("   Tip: keep Bambu Studio updated (Help → Check for Updates). Old versions")
+    print("   reject valid files and do not know newer printers.")
+    print("   Tip: in Studio's first-run screen, pick only your printer and the filaments you own.")
+    print("   That keeps its dropdowns short.")
+    if studio.system_root is None:
+        print("   ⚠️  Bambu Studio has not created its preset library yet.")
+        print("      Open it once. In its first-run window, untick all printers except yours")
+        print("      and untick filaments you do not own, then run this setup again.")
+        return 2
+    store = PresetStore(studio.system_root)
     print()
 
-    # --- Step 1: printer_config.json ---
-    print("───── 1/3 · Printer connection ─────")
-    cfg_path = config_path()
-    cfg_path = Path(cfg_path)
-
-    existing: dict = {}
-    if cfg_path.exists():
-        try:
-            existing = json.loads(cfg_path.read_text(encoding="utf-8"))
-            print(f"   Existing config found: {cfg_path}")
-            if not _ask_yes_no("Overwrite it?", default=False):
-                print("   Keeping existing printer_config.json.")
-                existing_was_kept = True
-            else:
-                existing_was_kept = False
-        except (OSError, json.JSONDecodeError):
-            existing_was_kept = False
+    print("───── 2/3 · Your printer ─────")
+    existing = config.printer or PrinterConfig()
+    keep = bool(config.printer) and _ask_yes_no(
+        f"Keep the saved printer ({existing.model or existing.ip or 'saved settings'})?", default=True)
+    if keep:
+        printer = existing
     else:
-        existing_was_kept = False
-
-    if not existing_was_kept:
-        print()
-        print("   On the printer touchscreen, go to:")
-        print("     Settings (gear) → WLAN → look for the IP address.")
-        ip = _ask(
-            "Printer IP address",
-            default=existing.get("printer_ip"),
-            validator=lambda v: _IPV4_RE.match(v) is not None,
-            hint="Looks like 192.168.1.234",
-        )
-
-        print()
-        print("   On the printer screen, go to:")
-        print("     Settings (gear) → Device → Device Info → SN.")
-        serial = _ask(
-            "Printer serial number",
-            default=existing.get("serial"),
-            validator=lambda v: _SERIAL_RE.match(v) is not None,
-            hint="A short alphanumeric string like 03919C470500378",
-        )
-
-        print()
-        print("   The 8-character access code can be found in either place:")
-        print("     • Bambu Studio: click your printer in the top bar → look for")
-        print("       'Access code' under the printer's settings panel.")
-        print("     • Printer touchscreen: Settings → General → LAN Only Mode")
-        print("       (the access code is shown above the toggle — you do NOT")
-        print("        need to enable LAN Only Mode for bambu-easy to work).")
-        access = _ask(
-            "Access code (8 characters, digits and/or letters a-f)",
-            default=existing.get("access_code"),
-            validator=lambda v: _ACCESS_CODE_RE.match(v) is not None,
-            hint="Looks like 0b78d6bd or 12345678",
-        )
-
-        cfg = {
-            "printer_ip": ip,
-            "serial": serial,
-            "access_code": access,
-        }
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-        try:
-            os.chmod(cfg_path, 0o600)
-        except OSError:
-            pass
-        print(f"   ✅ Wrote {cfg_path}")
-    print()
-
-    # --- Step 2: Install user presets into Bambu Studio ---
-    print("───── 2/3 · Filament presets ─────")
-    print("   bambu-easy ships filament presets that pin the correct nozzle")
-    print("   temperatures (e.g. PLA Matte at 230°C). These need to be copied")
-    print("   into your Bambu Studio install once.")
-    print()
-    if _ask_yes_no("Install them now?", default=True):
-        result = install_presets(overwrite=False)
-        if not result.success:
-            print(f"   ⚠️  {result.message}")
-            print("   You can re-run this later with: bambu-easy --install-presets")
-        else:
-            for name in result.installed:
-                print(f"   ✅ Installed: {name}")
-            for name in result.skipped:
-                print(f"   ⏭  Already there: {name}")
-            print(f"   Target: {result.target_dir}")
-            if result.installed:
-                print()
-                print("   ℹ️  IMPORTANT: Quit and re-open Bambu Studio so it picks up")
-                print("      the new presets.")
-    else:
-        print("   Skipping. You can run this later: bambu-easy --install-presets")
-    print()
-
-    # --- Step 3: Doctor ---
-    print("───── 3/3 · Health check ─────")
-    if _ask_yes_no("Run `bambu-easy --doctor` now to verify everything?", default=True):
-        from .cli import cmd_doctor
-        rc = cmd_doctor()
-        if rc != 0:
+        wants_live = _ask_yes_no(
+            "Connect to the printer over your network? (reads the attached nozzle and AMS spools)", default=True)
+        printer = PrinterConfig()
+        if wants_live:
             print()
-            print("   ⚠️  Doctor reported issues. Address them above and re-run:")
-            print("       bambu-easy --doctor")
-            return rc
+            print("   On the printer's touchscreen: Settings (gear) → WLAN shows the IP address.")
+            printer.ip = _ask("Printer IP address", default=existing.ip or None,
+                              validator=lambda v: _IPV4_RE.match(v) is not None, hint="Looks like 192.168.1.50")
+            print()
+            print("   Settings → Device (or General) → Device Info shows the serial number.")
+            printer.serial = _ask("Printer serial number", default=existing.serial or None,
+                                  validator=lambda v: _SERIAL_RE.match(v) is not None,
+                                  hint="15 characters. The first 3 identify the model.")
+            print()
+            print("   The 8-character access code is on the printer at Settings → LAN Only")
+            print("   (or in Bambu Studio: Device → Settings). You do NOT need to turn LAN Only on.")
+            same_device = printer.ip == existing.ip and printer.serial.upper() == existing.serial.upper()
+            printer.access_code = _ask("Access code (8 characters)", secret=True,
+                                       default=existing.access_code if same_device and existing.access_code else None,
+                                       validator=_ACCESS_CODE_RE.fullmatch)
+            dual = dual_nozzle_model_from_serial(printer.serial)
+            if dual:
+                print(f"   ❌ That serial belongs to a {dual}, which has two toolheads. "
+                      "bambu-easy supports single-toolhead printers for now.")
+                return 2
+        guess = model_from_serial(printer.serial) if printer.serial else None
+        model = None
+        if guess:
+            try:
+                model = store.resolve_model(guess)
+                print(f"   ✅ Your serial number says this is a {model}.")
+            except PresetNotFoundError:
+                model = None
+        if model is None:
+            model = _pick_model(store, None)
+        printer.model = model
 
+    config.printer = printer
+    saved = save_config(config)
+    config.path = saved
+    config.legacy = False
+    print(f"   ✅ Saved {saved}")
     print()
-    print("✅ Setup complete!")
+
+    print("───── 3/3 · Health check ─────")
+    from .cli import cmd_doctor
+    code = cmd_doctor(config)
     print()
-    print("   Try it now:")
-    print("     bambu-easy <some_makerworld_file.3mf>")
-    return 0
+    if code == 0:
+        print("✅ Setup complete. Try it:  bambu-easy <some_makerworld_file.3mf>")
+    else:
+        print("⚠️  Setup finished with warnings. Fix what is flagged above, then run: bambu-easy --doctor")
+    print(f"   Your config file ({config_path()}) can also hold filament and process overrides.")
+    print("   See the README section 'Your own filament settings'.")
+    return code

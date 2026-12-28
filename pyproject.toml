@@ -1,15 +1,31 @@
 [project]
 name = "bambu-easy"
-version = "0.1.4"
-description = "Friendly CLI to prepare 3MF files for the Bambu Lab P2S printer"
+version = "0.2.0"
+description = "Prepare any 3MF for your Bambu Lab printer: right printer, nozzle and filament, checked with a real slice before you print"
 requires-python = ">=3.10"
 authors = [{ name = "Mike Mones" }]
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["bambu", "bambu lab", "3d printing", "3mf", "bambu studio", "makerworld"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: End Users/Desktop",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Topic :: Printing",
+]
 dependencies = [
   "paho-mqtt>=2.0",
-  "trimesh>=4.0",
-  "numpy",
 ]
+
+[project.urls]
+Homepage = "https://github.com/mike-mones/bambu-easy"
+Issues = "https://github.com/mike-mones/bambu-easy/issues"
+Changelog = "https://github.com/mike-mones/bambu-easy/blob/master/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = ["pytest>=7"]
@@ -18,14 +34,15 @@ dev = ["pytest>=7"]
 bambu-easy = "bambu_easy.cli:main"
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["bambu_easy*"]
 
 [tool.setuptools.package-data]
-bambu_easy = [
-  "../tests/fixtures/*.3mf",
-  "data/presets/filament/*.json",
-]
+bambu_easy = ["data/*.3mf"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["studio: needs a real Bambu Studio install (skipped when it is missing)"]
