@@ -21,8 +21,10 @@ not just one person's P2S.
   is still read when no new config exists. The config is created readable only by its owner.
 - Personal settings are now plain data in `config.json` under `filament_overrides` and
   `process_overrides`, for example a custom nozzle temperature for one filament.
-- `--install-presets` now creates one user preset per config override, named
-  `<Bambu preset> bambu-easy`, instead of copying a bundled set.
+- `--install-presets` is now optional. Overrides are written into each prepared file, and Bambu
+  Studio 2.9 keeps them when it opens the file (checked in the app on a P2S). The command now
+  creates one user preset per config override, named `<Bambu preset> bambu-easy`, instead of
+  copying a bundled set.
 
 ### Added
 
@@ -42,6 +44,21 @@ not just one person's P2S.
 
 ### Fixed
 
+- **A file from another printer now fully becomes a file for your printer.** Bambu Studio's command
+  line reads only the keys written in a preset file. Bambu's presets keep most of their values,
+  including each printer's bed size and its start, end and filament-change G-code, in the parent
+  presets and templates they build on. Earlier versions (0.1.x included) produced files labelled
+  for the new printer that kept the old printer's bed size and G-code and still sliced. Presets are
+  now fully resolved the way the Studio app does it before they are applied, and a retargeted file
+  that still differs from the new printer's bed or G-code is rejected.
+- **Multi-plate projects move to the new bed correctly.** Studio lays plates out on a grid sized by
+  the bed, so plate 2 onwards landed in the wrong place on a printer with a different bed and failed
+  to slice. Each plate is now moved the way Studio does it: centred on a bigger bed, and on a smaller
+  bed (or one with a no-print corner) left alone when it fits and centred when it does not. Prime
+  tower positions move with their plate.
+- **Multi-colour projects keep their prime tower.** When every slot used the same filament preset
+  (for example two colours of PLA Basic), Studio's command line assumed one spool and turned the
+  prime tower off. It is now kept when the slots have different colours.
 - **Multi-plate projects are no longer destroyed.** The old recentring step merged every plate onto
   plate 1. Plates, items and filaments are now checked after preparation and a lost one is an error.
 - **Files from other printers no longer fail static validation.** The hardcoded extruder-variant

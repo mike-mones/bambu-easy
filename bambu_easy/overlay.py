@@ -135,6 +135,30 @@ def carry_customs(customs: dict, out: dict, same_printer: bool, same_nozzle: boo
     return applied, skipped
 
 
+def restore_prime_tower(source: dict, out: dict) -> bool:
+    """Undo Studio's command line switching the prime tower off for a multi-colour project.
+
+    When every slot is loaded with the same filament preset, the command line assumes
+    all colours were mapped to one spool and turns the prime tower off
+    (``disable_wipe_tower_after_mapping`` in BambuStudio.cpp). It keeps the tower when
+    the slots have different colours, but only learns the colours from an option that
+    also recalculates the designer's flush volumes. This applies the same colour rule.
+    """
+    if str(source.get("enable_prime_tower")) != "1" or str(out.get("enable_prime_tower")) != "0":
+        return False
+    source_diff = source.get("different_settings_to_system")
+    if isinstance(source_diff, list) and source_diff and "enable_prime_tower" in source_diff[0].split(";"):
+        return False
+    colours = {str(c).upper() for c in out.get("filament_colour", []) or [] if c}
+    if len(colours) < 2:
+        return False
+    out["enable_prime_tower"] = "1"
+    diff = out.get("different_settings_to_system")
+    if isinstance(diff, list) and diff:
+        diff[0] = ";".join(k for k in diff[0].split(";") if k and k != "enable_prime_tower")
+    return True
+
+
 def _squash(text: str) -> str:
     return re.sub(r"[^a-z0-9+]+", "", text.lower())
 

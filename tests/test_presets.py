@@ -1,7 +1,9 @@
+import json
+
 import pytest
 
-from bambu_easy.presets import (PresetNotFoundError, UnsupportedPrinterError, family, fmt_nozzle, process_class,
-                                process_layer_height)
+from bambu_easy.presets import (PresetNotFoundError, PresetStore, UnsupportedPrinterError, family, fmt_nozzle,
+                                process_class, process_layer_height)
 
 
 def test_models_lists_only_single_toolhead_printers(store):
@@ -86,3 +88,24 @@ def test_helper_parsers():
     assert process_layer_height("0.16mm Optimal @BBL P2S") == 0.16
     assert process_layer_height("fdm_process_common") is None
     assert process_class("0.20mm Standard @BBL P2S") == "standard"
+
+
+def test_resolve_applies_parent_then_includes_then_own_keys_like_studio(tmp_path):
+    folder = tmp_path / "machine"
+    folder.mkdir()
+    presets = {
+        "base": {"name": "base", "a": "parent", "b": "parent", "c": "parent"},
+        "gcode template": {"name": "gcode template", "type": "machine", "b": "include", "c": "include"},
+        "leaf": {"name": "leaf", "inherits": "base", "include": "gcode template", "c": "own"},
+        "loop": {"name": "loop", "include": ["loop"]},
+    }
+    for name, data in presets.items():
+        (folder / f"{name}.json").write_text(json.dumps(data), encoding="utf-8")
+    store = PresetStore(tmp_path)
+
+    leaf = store.resolve("machine", "leaf")
+
+    assert (leaf["a"], leaf["b"], leaf["c"]) == ("parent", "include", "own")
+    assert leaf["name"] == "leaf" and "type" not in leaf
+    with pytest.raises(PresetNotFoundError, match="includes itself"):
+        store.resolve("machine", "loop")

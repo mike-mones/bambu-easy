@@ -15,7 +15,7 @@ def real_store(real_studio):
     return PresetStore(real_studio.system_root)
 
 
-@pytest.mark.parametrize("printer", ["P2S", "P1S", "A1"])
+@pytest.mark.parametrize("printer", ["P2S", "P1S", "A1", "A1 mini"])
 def test_bundled_file_retargets_and_slices_for_each_printer(real_studio, real_store, squish_3mf, tmp_path, printer):
     try:
         model = real_store.resolve_model(printer)
@@ -30,6 +30,12 @@ def test_bundled_file_retargets_and_slices_for_each_printer(real_studio, real_st
     settings = read_project_settings(out)
     assert settings["printer_model"] == model
     assert settings["filament_settings_id"][0].startswith("Bambu PLA Basic")
+    # Studio's command line ignores a preset's ``include`` templates, so a half-applied printer
+    # keeps the old bed and loses its real start and filament-change G-code.
+    if result.retargeted:
+        preset = real_store.resolve("machine", machine.name)
+        for key in ("printable_area", "machine_start_gcode", "change_filament_gcode"):
+            assert settings[key] == preset[key], key
 
 
 def test_a_failed_preparation_leaves_nothing_behind(real_studio, real_store, squish_3mf, tmp_path):

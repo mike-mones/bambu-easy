@@ -11,10 +11,10 @@ from typing import Callable
 from . import overlay
 from .config import BED_TYPES, Config
 from .filaments import map_source_filament
-from .plate import ensure_on_plate
+from .plate import ensure_on_plate, fit_plates_to_bed
 from .presets import Machine, PresetStore, family, fmt_nozzle, process_class
 from .printer import Spool
-from .retarget import apply_presets
+from .retarget import GCODE_TEMPLATE_KEYS, apply_presets
 from .studio import StudioInstall
 from .threemf import (build_item_count, plate_count, read_project_settings, write_project_settings)
 from .userpresets import installed_override_presets, override_preset_name
@@ -187,30 +187,35 @@ def prepare_3mf(
                       for i, p in enumerate(presets)]
         changed = overlay.apply_filament_overrides(settings, slot_infos, config.filament_overrides)
         if changed:
+            # Bambu Studio 2.9 keeps these values when it opens the file, because each one is listed in
+            # different_settings_to_system. A matching "<preset> bambu-easy" user preset is only used by
+            # name when the user chose to install one.
             available = installed_override_presets(studio)
             ids = settings.get("filament_settings_id")
-            missing = False
             for index in changed:
                 name = override_preset_name(presets[index])
                 if name in available and isinstance(ids, list) and index < len(ids):
                     ids[index] = name
-                else:
-                    missing = True
-            if missing:
-                notes.append("Your filament overrides are in the file. For Bambu Studio's filament "
-                             "dialog to show them too, run: bambu-easy --install-presets")
+            keys = sorted({key for keys in changed.values() for key in keys})
+            notes.append(f"Applied your filament settings from config: {', '.join(keys)}")
 
         chosen_color = color or (spool[0].color if spool and slots == 1 and not filament else None)
         if chosen_color:
             overlay.set_filament_colors(settings, chosen_color)
+        if overlay.restore_prime_tower(info.settings, settings):
+            notes.append("Kept the prime tower on for this multi-colour project")
 
         staged = Path(work) / "staged.3mf"
+        if retarget:
+            notes.extend(fit_plates_to_bed(str(retargeted), info.settings, settings))
         write_project_settings(retargeted, staged, settings)
         moved, place_msg = ensure_on_plate(str(staged), settings)
         if moved:
             notes.append(f"Moved the object onto the plate: {place_msg}")
 
         _check_postconditions(info, str(staged), settings)
+        if retarget:
+            _check_machine_applied(settings, store.resolve("machine", machine.name), machine.name)
         errors = check_touched_settings(settings, touched)
         if errors:
             raise ValidationError("\n".join(errors))
@@ -238,3 +243,22 @@ def _check_postconditions(info: SourceInfo, staged: str, settings: dict) -> None
     out_slots = len(settings.get("filament_settings_id", []) or [])
     if out_slots != info.slots:
         raise ValidationError(f"the project had {info.slots} filament(s) but the result has {out_slots}")
+
+
+def _check_machine_applied(settings: dict, preset: dict, name: str) -> None:
+    """Fail if a retargeted project kept parts of the old printer (bed shape or G-code)."""
+    wrong = [key for key in ("printable_area", "printable_height", *GCODE_TEMPLATE_KEYS)
+             if key in preset and _normalise(settings.get(key)) != _normalise(preset[key])]
+    if wrong:
+        raise ValidationError(f"the result does not fully use the {name} printer settings "
+                              f"({', '.join(wrong)} differ)")
+
+
+def _normalise(value):
+    if isinstance(value, list):
+        return [_normalise(v) for v in value]
+    text = str(value if value is not None else "")
+    try:
+        return f"{float(text):g}"
+    except ValueError:
+        return text.replace("\r\n", "\n")

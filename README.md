@@ -10,7 +10,8 @@ bambu-easy never starts a print. It only makes sure the file is right.
 
 1. Reads your project and works out which printer, nozzle and filament it was made for.
 2. Retargets it to your printer with Bambu Studio's own profiles, so you do not need to open the
-   file in Studio first. Plates, objects, colours and the designer's own settings (infill, walls,
+   file in Studio first. The printer's bed, start G-code and filament-change G-code all come from
+   your printer's profile. Plates, objects, colours and the designer's own settings (infill, walls,
    supports and so on) are kept.
 3. Picks the filament from the spool loaded in your AMS, or from `-f`, or from the file.
 4. Slices every plate with Bambu Studio's command line to prove the result works.
@@ -103,6 +104,12 @@ purpose, or `--force` to continue anyway.
 Multi-plate projects keep all their plates. Files with several filaments keep their own
 filaments and colours, and each one is matched to the closest Bambu preset.
 
+When a file moves to a printer with a different bed size, each plate's objects are moved the way
+Bambu Studio does it: centred on a bigger bed, and on a smaller bed left where they are if they
+fit, or centred if they do not. Check the arrangement in Studio's Preview before printing a file
+that changed bed size. An object bigger than your bed cannot be fixed this way, and the slice check
+will fail.
+
 ## Your own filament settings
 
 Settings you want on every print live in the config file, so nothing about your setup has to be
@@ -130,8 +137,10 @@ baked into the tool. The file is per user and lives here:
   several match, the most specific one wins.
 - Setting names are the ones Bambu Studio uses inside a project, such as `nozzle_temperature`,
   `textured_plate_temp` or `wall_loops`. Names Studio does not use for your printer are ignored.
-- Overrides are written into the file you get back. To make them show up in Studio's own filament
-  dialog too, run `bambu-easy --install-presets`. That adds a user preset named
+- Overrides are written into the file you get back, and Bambu Studio keeps them when it opens the
+  file (it shows the filament as `* Bambu PLA Matte`, the star meaning "changed for this project").
+  If you also want them as named presets you can pick in Studio for files you open without
+  bambu-easy, run `bambu-easy --install-presets`. That adds a user preset named
   `<Bambu preset> bambu-easy` for each override. Close Studio first, then reopen it.
 
 The printer's LAN access code is stored in this file, which is readable only by you. Never paste it

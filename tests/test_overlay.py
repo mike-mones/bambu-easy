@@ -1,5 +1,5 @@
 from bambu_easy.overlay import (SlotInfo, apply_filament_overrides, apply_process_overrides, carry_customs, fit_shape,
-                                mark_modified, process_customs, set_filament_colors, set_setting,
+                                mark_modified, process_customs, restore_prime_tower, set_filament_colors, set_setting,
                                 set_slot_setting)
 
 
@@ -107,3 +107,21 @@ def test_process_overrides_and_colours():
     assert settings["different_settings_to_system"][0] == "outer_wall_speed"
     set_filament_colors(settings, "#FF0000", slots=[1])
     assert settings["filament_colour"] == ["#111111", "#FF0000"]
+
+
+def test_prime_tower_is_restored_when_studio_turned_it_off_for_a_multicolour_project():
+    source = {"enable_prime_tower": "1", "different_settings_to_system": ["", "", "", ""]}
+    out = {"enable_prime_tower": "0", "filament_colour": ["#A27428", "#FFFFFF"],
+           "different_settings_to_system": ["enable_support;enable_prime_tower", "", "", ""]}
+    assert restore_prime_tower(source, out) is True
+    assert out["enable_prime_tower"] == "1"
+    assert out["different_settings_to_system"][0] == "enable_support"
+
+
+def test_prime_tower_stays_off_for_one_colour_or_when_the_designer_turned_it_off():
+    one_colour = {"enable_prime_tower": "0", "filament_colour": ["#FFFFFF", "#ffffff"]}
+    assert restore_prime_tower({"enable_prime_tower": "1"}, one_colour) is False
+    designer_off = {"enable_prime_tower": "1", "different_settings_to_system": ["enable_prime_tower", ""]}
+    two_colours = {"enable_prime_tower": "0", "filament_colour": ["#000000", "#FFFFFF"]}
+    assert restore_prime_tower(designer_off, two_colours) is False
+    assert two_colours["enable_prime_tower"] == "0"

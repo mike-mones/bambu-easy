@@ -89,7 +89,7 @@ def slice_check(studio: StudioInstall, path: str | Path, expected_plates: int = 
         result_file = Path(out_dir) / "result.json"
         if not result_file.is_file():
             tail = " | ".join((proc.stderr or proc.stdout or "").strip().splitlines()[-3:])
-            return SliceResult(False, f"Bambu Studio exited without a result. {tail}")
+            return SliceResult(False, f"Bambu Studio exited without a result (exit {proc.returncode}). {tail}")
         data = json.loads(result_file.read_text(encoding="utf-8"))
         code = data.get("return_code")
         if code != 0:

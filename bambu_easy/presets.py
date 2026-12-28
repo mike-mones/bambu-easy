@@ -76,6 +76,7 @@ class PresetStore:
     def __init__(self, system_root: Path):
         self.root = Path(system_root)
         self._raw: dict[tuple[str, str], dict] = {}
+        self._resolved: dict[tuple[str, str], dict] = {}
         self._names: dict[str, dict[str, Path]] = {}
         self._compat_cache: dict[tuple[str, str], list[str]] = {}
 
@@ -102,20 +103,32 @@ class PresetStore:
         return self._raw[key]
 
     def resolve(self, kind: str, name: str) -> dict:
-        """Return the preset with its whole ``inherits`` chain flattened."""
-        chain = []
-        seen = set()
-        current: str | None = name
-        while current and current not in seen:
-            seen.add(current)
-            data = self.raw(kind, current)
-            chain.append(data)
-            current = data.get("inherits")
-            if current and current not in self._name_index(kind):
-                break
+        """Return the preset flattened the way Bambu Studio does it.
+
+        Studio starts from the fully resolved ``inherits`` parent, applies each preset
+        named in ``include`` on top (templates holding G-code or per-nozzle values),
+        then applies the preset's own keys (``PresetBundle.cpp``). Studio's command
+        line does neither step for a file passed to it, so presets are flattened here.
+        """
+        cache_key = (kind, name)
+        if cache_key not in self._resolved:
+            self._resolved[cache_key] = self._flatten(kind, name, ())
+        return dict(self._resolved[cache_key])
+
+    def _flatten(self, kind: str, name: str, stack: tuple[str, ...]) -> dict:
+        if name in stack:
+            raise PresetNotFoundError(f"{kind} preset {name!r} inherits or includes itself")
+        stack = stack + (name,)
+        data = self.raw(kind, name)
         merged: dict = {}
-        for data in reversed(chain):
-            merged.update(data)
+        parent = data.get("inherits")
+        if parent and parent in self._name_index(kind):
+            merged.update(self._flatten(kind, parent, stack))
+        for included in _names(data.get("include")):
+            if included in self._name_index(kind):
+                template = self._flatten(kind, included, stack)
+                merged.update({k: v for k, v in template.items() if k not in _PRESET_META_KEYS})
+        merged.update(data)
         merged["name"] = name
         return merged
 
@@ -259,3 +272,17 @@ class PresetStore:
 
 def _squash(text: str) -> str:
     return re.sub(r"[^a-z0-9+]+", "", text.lower())
+
+
+# Keys that describe a preset file rather than a print setting. Never copied from an included template.
+_PRESET_META_KEYS = frozenset({"name", "inherits", "include", "instantiation", "from", "type",
+                               "setting_id", "description", "filament_id", "version"})
+
+
+def _names(value) -> list[str]:
+    """``include`` may be a single name or a list of names."""
+    if isinstance(value, str):
+        return [value] if value else []
+    if isinstance(value, list):
+        return [v for v in value if isinstance(v, str) and v]
+    return []

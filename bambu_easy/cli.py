@@ -198,11 +198,10 @@ def cmd_doctor(config: Config) -> int:
     if config.filament_overrides:
         from .userpresets import installed_override_presets
         have = installed_override_presets(studio)
+        print(f"    Filament overrides for: {', '.join(sorted(config.filament_overrides))}. "
+              "They are written into every file bambu-easy prepares.")
         if have:
-            _ok(f"{len(have)} bambu-easy filament preset(s) installed in Bambu Studio")
-        else:
-            _warn("You have filament overrides but no matching presets in Bambu Studio. "
-                  "Run `bambu-easy --install-presets` so the filament dialog shows them.")
+            _ok(f"{len(have)} optional bambu-easy filament preset(s) installed in Bambu Studio")
     return code
 
 
@@ -311,7 +310,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--doctor", action="store_true", help="Check Bambu Studio, config and printer connection.")
     parser.add_argument("--self-test", action="store_true", help="Prepare the bundled test file end to end.")
     parser.add_argument("--install-presets", action="store_true",
-                        help="Create Bambu Studio filament presets for the overrides in your config.")
+                        help="Optional: also add your filament overrides to Bambu Studio as named presets.")
     parser.add_argument("--list-printers", action="store_true", help="Show supported printers and nozzles.")
     parser.add_argument("--list-filaments", action="store_true", help="Show filaments available for your printer.")
     parser.add_argument("--debug", action="store_true", help="Show full tracebacks.")
