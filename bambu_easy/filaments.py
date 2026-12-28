@@ -22,24 +22,26 @@ def map_source_filament(store: PresetStore, machine: Machine, name: str = "",
     """
     if filament_id:
         try:
-            return store.select_filament(machine, filament_id=filament_id)
+            return store.select_filament(machine, filament_id=filament_id, material=material)
         except PresetNotFoundError:
             pass
     for query in _strip_leading_words(name):
         if len(query) < 3:
             continue
         try:
-            return store.select_filament(machine, query=query)
+            return store.select_filament(machine, query=query, exact=True, material=material)
         except PresetNotFoundError:
             continue
-    for generic in (f"Generic {material}" if material else "", "Generic PLA"):
-        if not generic:
-            continue
+    if material:
         try:
-            return store.select_filament(machine, query=generic)
+            return store.select_filament(machine, query=f"Generic {material}", exact=True, material=material)
         except PresetNotFoundError:
-            continue
-    raise PresetNotFoundError(f"No filament preset on {machine.name} matches {name or filament_id or material!r}")
+            pass
+    label = name or filament_id or material or "unknown filament"
+    raise PresetNotFoundError(
+        f"No compatible filament preset on {machine.name} matches {label!r}. "
+        "Run `bambu-easy --list-filaments` and select a preset with -f."
+    )
 
 
 def preset_for_spool(store: PresetStore, machine: Machine, spool: Spool) -> str | None:

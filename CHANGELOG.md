@@ -44,6 +44,11 @@ not just one person's P2S.
 
 ### Fixed
 
+- Setup hides access codes and won't reuse one after the printer address or serial changes.
+- Selecting another printer model no longer borrows the saved printer's nozzle or AMS.
+  An unusable `--slot` now stops preparation instead of being ignored.
+- Automatic filament matching no longer substitutes PLA for an unsupported material.
+- `--self-test` works without a P2S profile and accepts `-p` and `-n`.
 - **A file from another printer now fully becomes a file for your printer.** Bambu Studio's command
   line reads only the keys written in a preset file. Bambu's presets keep most of their values,
   including each printer's bed size and its start, end and filament-change G-code, in the parent

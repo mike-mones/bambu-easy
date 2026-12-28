@@ -242,15 +242,20 @@ class PresetStore:
         return min(presets, key=score)
 
     def select_filament(self, machine: Machine, query: str | None = None,
-                        filament_id: str | None = None, exact: bool = False) -> str:
+                        filament_id: str | None = None, exact: bool = False, *, material: str = "") -> str:
         """Find the filament preset for a machine by AMS filament id or free text."""
         presets = self.filament_presets(machine.name)
+        if material:
+            wanted_type = _squash(material)
+            presets = [n for n in presets if any(
+                _squash(t) == wanted_type for t in _names(self.resolve("filament", n).get("filament_type"))
+            )]
         if filament_id:
             by_id = [n for n in presets if self.resolve("filament", n).get("filament_id") == filament_id]
             if by_id:
                 return min(by_id, key=lambda n: (len(n), n))
-        if query:
-            wanted = _squash(query)
+        wanted = _squash(query or "")
+        if wanted:
             scored = []
             for name in presets:
                 fam = _squash(family(name))
@@ -280,7 +285,7 @@ _PRESET_META_KEYS = frozenset({"name", "inherits", "include", "instantiation", "
 
 
 def _names(value) -> list[str]:
-    """``include`` may be a single name or a list of names."""
+    """Studio stores names as either a single string or a list."""
     if isinstance(value, str):
         return [value] if value else []
     if isinstance(value, list):

@@ -31,8 +31,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m pip install build
+      - run: python -m pip install build pipx
       - run: python -m build
+      - name: Install the checkout like a new user and run outside the repository
+        env:
+          PIPX_BIN_DIR: ${{ runner.temp }}/pipx-bin
+        run: |
+          python -m pipx install .
+          cd "$RUNNER_TEMP"
+          "$PIPX_BIN_DIR/bambu-easy" --version
       - name: The wheel ships the self-test file and nothing from tests/
         run: |
           python - <<'PY'

@@ -1,10 +1,9 @@
 # bambu-easy
 
-Take a 3MF project from MakerWorld or anywhere else and get back a file that is ready to print on
-*your* Bambu Lab printer, with the right nozzle, filament and profile, checked by a real slice in
-Bambu Studio before you ever press Print.
+Prepare a Bambu Studio 3MF project for your Bambu Lab printer. You can start with a MakerWorld
+download, even if the designer used a different printer.
 
-bambu-easy never starts a print. It only makes sure the file is right.
+bambu-easy never starts a print. You review the result in Bambu Studio.
 
 ## What it does
 
@@ -14,11 +13,11 @@ bambu-easy never starts a print. It only makes sure the file is right.
    your printer's profile. Plates, objects, colours and the designer's own settings (infill, walls,
    supports and so on) are kept.
 3. Picks the filament from the spool loaded in your AMS, or from `-f`, or from the file.
-4. Slices every plate with Bambu Studio's command line to prove the result works.
-5. Writes `<name>_ready.3mf` only if that slice succeeds, so you never get a half-good file.
+4. By default, slices every plate with Bambu Studio's command line.
+5. Writes `<name>_ready.3mf` after the checks pass. A successful slice doesn't guarantee a
+   successful print.
 
-Nothing about printers, nozzles or filaments is hardcoded. It all comes from the profiles inside
-your own Bambu Studio install, so new printers and filaments show up when you update Studio.
+Printer, nozzle and filament choices come from the profiles in your Bambu Studio installation.
 
 ## Supported printers
 
@@ -39,7 +38,7 @@ pick only your own printer and the filaments you own, which keeps Studio's dropd
 Studio up to date, because old versions reject newer files and do not know newer printers.
 
 ```bash
-pipx install git+https://github.com/mike-mones/bambu-easy
+pipx install .    # from the downloaded or cloned repository
 bambu-easy --setup
 ```
 
@@ -61,7 +60,8 @@ you have.
 bambu-easy ~/Downloads/cool_thing.3mf
 ```
 
-Open `cool_thing_ready.3mf` in Bambu Studio and press Print. That is the whole workflow.
+In Bambu Studio, slice `cool_thing_ready.3mf` and check Preview, the nozzle and the filament
+mapping before printing. For multicolour projects, check the transitions and prime tower too.
 
 | Flag | What it does |
 |---|---|
@@ -69,7 +69,7 @@ Open `cool_thing_ready.3mf` in Bambu Studio and press Print. That is the whole w
 | `-n 0.6` | Nozzle diameter in mm. Default is the file's. |
 | `-f "PLA Matte"` | Filament for every slot. See `--list-filaments`. |
 | `-q quality` | Replace the designer's quality settings with a tier (see below). |
-| `--slot A2` | Use a specific AMS slot instead of the fullest spool. |
+| `--slot A2` | Pick a live AMS slot for a single-filament file. Cannot be combined with `-f`. |
 | `--color "#FF8800"` | Filament colour. |
 | `--bed "Textured PEI Plate"` | Build plate type. |
 | `-o out.3mf` | Output path. |
@@ -98,6 +98,17 @@ layer height is a fraction of your nozzle size:
 If a printer is connected, bambu-easy compares the file's nozzle with the one on the printer and
 stops when they differ, so you do not slice for the wrong hotend. Use `-n` to choose the nozzle on
 purpose, or `--force` to continue anyway.
+
+### Filament and AMS selection
+
+For a single-filament project, bambu-easy picks the fullest loaded spool it can match to a
+compatible preset. `--slot` requires a connection to the target printer. When `-p` selects a
+different model, the saved printer's nozzle and AMS are ignored. Without live data the tool
+uses the project's filaments. `-f` overrides the material for **every** slot.
+
+Automatic matching uses the filament ID or preset name, then a generic preset for the same
+material. If none matches, the tool stops rather than assuming PLA. Use `--list-filaments -p`
+with your model to find a suitable profile.
 
 ### Multi-plate and multicolour files
 
@@ -143,8 +154,9 @@ baked into the tool. The file is per user and lives here:
   bambu-easy, run `bambu-easy --install-presets`. That adds a user preset named
   `<Bambu preset> bambu-easy` for each override. Close Studio first, then reopen it.
 
-The printer's LAN access code is stored in this file, which is readable only by you. Never paste it
-into an issue or a pull request.
+The LAN access code is stored in plain text in this file. On macOS and Linux the wizard sets
+owner-only permissions. It hides the code during entry and only offers to reuse it for the same
+IP address and serial number. Never share the file or paste the code into an issue or pull request.
 
 ## Finding your printer details
 

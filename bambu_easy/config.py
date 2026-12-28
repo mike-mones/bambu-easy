@@ -34,7 +34,7 @@ class ConfigError(Exception):
 class PrinterConfig:
     model: str | None = None  # e.g. "Bambu Lab P2S". Inferred from the serial when absent.
     ip: str = ""
-    access_code: str = ""
+    access_code: str = field(default="", repr=False)
     serial: str = ""
 
     @property

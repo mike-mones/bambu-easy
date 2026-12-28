@@ -1,7 +1,9 @@
 """Interactive `bambu-easy --setup`."""
 from __future__ import annotations
 
+import getpass
 import re
+import sys
 
 from .config import Config, PrinterConfig, config_path, save_config
 from .presets import PresetNotFoundError, PresetStore
@@ -13,13 +15,17 @@ _SERIAL_RE = re.compile(r"^[A-Z0-9]{8,20}$", re.IGNORECASE)
 _ACCESS_CODE_RE = re.compile(r"^[0-9A-Za-z]{8}$")
 
 
-def _ask(prompt: str, default: str | None = None, validator=None, hint: str | None = None) -> str:
+def _ask(prompt: str, default: str | None = None, validator=None, hint: str | None = None,
+         *, secret: bool = False) -> str:
     if hint:
         print(f"   💡 {hint}")
-    suffix = f" [{default}]" if default else ""
+    suffix = ""
+    if default:
+        suffix = " [Enter to keep saved code]" if secret else f" [{default}]"
+    read = getpass.getpass if secret and sys.stdin.isatty() else input
     while True:
         try:
-            value = input(f"   {prompt}{suffix}: ").strip()
+            value = read(f"   {prompt}{suffix}: ").strip()
         except (EOFError, KeyboardInterrupt):
             print("\n   Stopped.")
             raise SystemExit(130)
@@ -112,8 +118,10 @@ def run_setup(config: Config) -> int:
             print()
             print("   The 8-character access code is on the printer at Settings → LAN Only")
             print("   (or in Bambu Studio: Device → Settings). You do NOT need to turn LAN Only on.")
-            printer.access_code = _ask("Access code (8 characters)", default=existing.access_code or None,
-                                       validator=lambda v: _ACCESS_CODE_RE.match(v) is not None)
+            same_device = printer.ip == existing.ip and printer.serial.upper() == existing.serial.upper()
+            printer.access_code = _ask("Access code (8 characters)", secret=True,
+                                       default=existing.access_code if same_device and existing.access_code else None,
+                                       validator=_ACCESS_CODE_RE.fullmatch)
             dual = dual_nozzle_model_from_serial(printer.serial)
             if dual:
                 print(f"   ❌ That serial belongs to a {dual}, which has two toolheads. "

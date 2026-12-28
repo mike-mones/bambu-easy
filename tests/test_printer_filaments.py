@@ -27,6 +27,24 @@ def test_unknown_filaments_fall_back_to_the_generic_preset_for_the_material(stor
     assert map_source_filament(store, p2s, name="Weird Brand Rainbow", material="PLA") == "Generic PLA @BBL P2S"
 
 
+@pytest.mark.parametrize("name, fid, material", [
+    ("Other brand", "", "ABS"),
+    ("Other Matte", "", "PETG"),
+    ("PLA Basic", "GFA00", "ABS"),
+    ("", "", ""),
+])
+def test_automatic_selection_never_substitutes_another_material(store, p2s, name, fid, material):
+    with pytest.raises(PresetNotFoundError, match="--list-filaments"):
+        map_source_filament(store, p2s, name=name, filament_id=fid, material=material)
+
+
+def test_fuller_unsupported_spool_does_not_get_a_pla_profile(store, p2s):
+    unknown = spool("A1", "Other", "", 100, material="ABS")
+    supported = spool("A2", "PLA Basic", "GFA00", 30)
+    assert pick_spool(store, p2s, [unknown, supported])[0] == supported
+    assert pick_spool(store, p2s, [unknown, supported], slot_hint="A1") is None
+
+
 def test_a_printer_with_no_matching_filament_gets_a_clear_error(store):
     a1 = store.machine_for("Bambu Lab A1", "0.4")   # the fake tree has no A1 filaments
     with pytest.raises(PresetNotFoundError, match="Bambu Lab A1 0.4 nozzle"):

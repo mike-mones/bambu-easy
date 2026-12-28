@@ -205,7 +205,8 @@ def cmd_doctor(config: Config) -> int:
     return code
 
 
-def cmd_self_test(config: Config, skip_validate: bool, debug: bool) -> int:
+def cmd_self_test(config: Config, skip_validate: bool, debug: bool,
+                  printer: str | None = None, nozzle: str | None = None) -> int:
     opened = _open_studio()
     if not opened:
         return 2
@@ -215,8 +216,15 @@ def cmd_self_test(config: Config, skip_validate: bool, debug: bool) -> int:
         _fail(f"Bundled test file missing: {fixture}")
         return 2
     try:
-        model = configured_model(config, store) or store.resolve_model("P2S")
-        machine = store.machine_for(model, "0.4")
+        model = store.resolve_model(printer) if printer else configured_model(config, store)
+        if not model:
+            models = store.models()
+            if not models:
+                raise PresetNotFoundError("No single-toolhead printer profiles found in Bambu Studio.")
+            model = models[0]
+        sizes = store.nozzles_for(model)
+        default_size = "0.4" if "0.4" in sizes else sizes[0]
+        machine = store.machine_for(model, nozzle or config.default("nozzle") or default_size)
     except PresetNotFoundError as exc:
         _fail(str(exc))
         return 2
@@ -243,26 +251,27 @@ def cmd_self_test(config: Config, skip_validate: bool, debug: bool) -> int:
     return 0
 
 
-def _choose_machine(args, config: Config, store: PresetStore, source_model: str | None,
-                    source_nozzle: str | None, status: PrinterStatus | None) -> tuple[Machine, list[str]]:
-    """Decide printer and nozzle. Returns (machine, reasons) where reasons explain each choice."""
-    reasons: list[str] = []
+def _target_model(args, config: Config, store: PresetStore, source_model: str | None) -> tuple[str, str, bool]:
+    """Return the target, its origin and whether the configured printer can supply live data."""
+    try:
+        saved = configured_model(config, store)
+    except PresetNotFoundError:
+        if not args.printer:
+            raise
+        saved = None
     if args.printer:
         model = store.resolve_model(args.printer)
-        reasons.append(f"Printer: {model} (--printer)")
-    else:
-        model = configured_model(config, store)
-        if model:
-            reasons.append(f"Printer: {model} (your config)")
-        elif source_model:
-            try:
-                model = store.resolve_model(source_model)
-                reasons.append(f"Printer: {model} (taken from the file, no printer in your config)")
-            except PresetNotFoundError:
-                model = None
-    if not model:
-        raise PresetNotFoundError("I don't know which printer to prepare for. Run `bambu-easy --setup`, "
-                                  "or pass --printer P2S (or P1S, A1, X1C ...).")
+        return model, "--printer", model == saved
+    if saved:
+        return saved, "your config", True
+    if source_model:
+        return store.resolve_model(source_model), "taken from the file, no printer in your config", False
+    raise PresetNotFoundError("I don't know which printer to prepare for. Run `bambu-easy --setup`, "
+                              "or pass --printer P2S (or P1S, A1, X1C ...).")
+
+
+def _choose_nozzle(args, config: Config, store: PresetStore, model: str,
+                   source_nozzle: str | None, status: PrinterStatus | None) -> tuple[Machine, str]:
     attached = fmt_nozzle(status.nozzle) if status and status.nozzle else None
     if args.nozzle:
         nozzle, why = fmt_nozzle(args.nozzle), "--nozzle"
@@ -275,10 +284,8 @@ def _choose_machine(args, config: Config, store: PresetStore, source_model: str 
     machine = store.machine_for(model, nozzle)
     if attached:
         verdict = "matches the attached nozzle" if attached == nozzle else f"MISMATCH, printer has {attached}mm"
-        reasons.append(f"Nozzle: {nozzle}mm ({why}, {verdict})")
-    else:
-        reasons.append(f"Nozzle: {nozzle}mm ({why})")
-    return machine, reasons
+        why += f", {verdict}"
+    return machine, f"Nozzle: {nozzle}mm ({why})"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -297,7 +304,7 @@ def build_parser() -> argparse.ArgumentParser:
                                                   "See --list-filaments. Default: loaded AMS spool or the file's own.")
     parser.add_argument("-q", "--quality", choices=QUALITY_TIERS, default=None,
                         help="Replace the designer's quality settings with a tier. Default: keep them.")
-    parser.add_argument("--slot", help='Use a specific AMS slot, for example "A2". Default: the fullest spool.')
+    parser.add_argument("--slot", help='Use a live AMS slot for a single-filament project, for example "A2".')
     parser.add_argument("--color", help="Filament colour as #RRGGBB. Default: the project's or the AMS spool's.")
     parser.add_argument("--bed", choices=BED_TYPES, help="Build plate type. Default: from config or the file.")
     parser.add_argument("--skip-bs-validate", action="store_true",
@@ -339,7 +346,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.doctor:
         return cmd_doctor(config)
     if args.self_test:
-        return cmd_self_test(config, args.skip_bs_validate, args.debug)
+        return cmd_self_test(config, args.skip_bs_validate, args.debug, args.printer, args.nozzle)
     if not args.input:
         build_parser().print_help()
         return 0
@@ -363,15 +370,24 @@ def main(argv: list[str] | None = None) -> int:
     try:
         _info(f"🔍 Reading {source}")
         info = inspect_source(source)
-        status, reason = poll_printer(config)
+        model, origin, use_live = _target_model(args, config, store, info.model)
+        if args.slot and (args.filament or info.slots != 1):
+            _fail("--slot requires a single-filament project without -f.")
+            return 2
+        status, reason = poll_printer(config) if use_live else (None, None)
+        if not use_live and config.printer and config.printer.can_connect:
+            _info("The saved printer is not the target. Its nozzle and AMS will not be used.")
         if status is not None:
             _ok(f"Live printer online, {status.nozzle or '?'}mm nozzle")
         elif reason:
-            _warn(f"Live printer unavailable ({reason}). Using the file's own settings.")
-        machine, reasons = _choose_machine(args, config, store, info.model, info.nozzle, status)
+            _warn(f"Live printer unavailable ({reason}).")
+        if args.slot and status is None:
+            _fail("--slot requires a live connection to the target printer. Check `bambu-easy --doctor`.")
+            return 2
+        machine, nozzle_reason = _choose_nozzle(args, config, store, model, info.nozzle, status)
         _info("🎯 Decisions:")
-        for line in reasons:
-            print(f"    {line}")
+        print(f"    Printer: {model} ({origin})")
+        print(f"    {nozzle_reason}")
 
         attached = fmt_nozzle(status.nozzle) if status and status.nozzle else None
         if attached and attached != machine.nozzle and not args.force:
@@ -383,11 +399,16 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
         spool = None
-        if status and not args.filament:
+        if status and info.slots == 1 and not args.filament:
             spool = pick_spool(store, machine, status.spools, args.slot)
             if args.slot and spool is None:
                 _fail(f"AMS slot {args.slot} is empty or holds a filament I can't match.")
                 return 2
+            if spool is None and any(s.loaded for s in status.spools):
+                _fail("No loaded AMS filament matches a compatible preset. Check --list-filaments or specify -f.")
+                return 2
+            if spool:
+                print(f"    AMS slot: {spool[0].slot} ({spool[1]})")
 
         quality = args.quality
         print(f"    Quality:  {quality or 'keep the file’s own settings'}")
@@ -427,11 +448,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.auto_open:
         opened_ok, message = _open_in_default_app(output)
         if opened_ok:
-            print(f"   🚀 Opening in Bambu Studio ({message}). Press Print when it loads.")
+            print(f"   🚀 Opening in Bambu Studio ({message}).")
         else:
-            _warn(f"Could not open it automatically ({message}). Open the file in Bambu Studio and press Print.")
-    else:
-        print(f"   Open it in Bambu Studio and press Print.")
+            _warn(f"Could not open it automatically ({message}). Open the file in Bambu Studio.")
+    print("   Slice in Bambu Studio and check Preview, the nozzle and filament mapping before printing.")
     return 0
 
 
